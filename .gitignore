@@ -1,0 +1,10 @@
+# Secrets: never commit
+.env
+
+# Local data: SQLite checkpoints and the Chroma index (rebuilt with python scripts/rebuild_index.py)
+data/
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/

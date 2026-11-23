@@ -1,0 +1,22 @@
+python-dotenv==1.2.4
+httpx==0.28.1
+chromadb==1.5.9
+langgraph==1.2.24
+langgraph-checkpoint-sqlite==3.1.3
+langchain-google-genai==4.5.2
+pydantic==2.14.4
+pytest==9.2.0
+slack-bolt==1.30.0
+tenacity==9.1.4
+
+# Not used directly; chromadb needs it. Pinned because Windows Smart App Control
+# blocks the DLL in grpcio 1.85.x, while 1.80.0 is allowed.
+grpcio==1.80.0
+
+# Not used directly; langsmith (through langchain-core) needs it. Pinned because Windows
+# Smart App Control blocks the DLL in xxhash 4.1.0, while 4.0.2 is allowed.
+xxhash==4.0.2
+
+# Not used directly; langgraph's checkpointer needs it. Pinned because Windows
+# Smart App Control blocks the DLL in ormsgpack 1.13.x, while 1.12.2 is allowed.
+ormsgpack==1.12.2
