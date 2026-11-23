@@ -35,7 +35,18 @@ JIRA_EMAIL = _required("JIRA_EMAIL")
 JIRA_API_TOKEN = _required("JIRA_API_TOKEN")
 JIRA_PROJECT_KEY = _required("JIRA_PROJECT_KEY")
 
-GOOGLE_API_KEY = _required("GOOGLE_API_KEY")
+def _gemini_api_keys():
+    """Return the Gemini API keys as a list: GOOGLE_API_KEYS ("key1,key2"), or else the single GOOGLE_API_KEY."""
+    # Each key should come from a different Google Cloud project: rate limits are per project, and
+    # llm.py switches to the next key when one is rate-limited. The order is the order they are tried in.
+    text = os.getenv("GOOGLE_API_KEYS", "").strip() or _required("GOOGLE_API_KEY")
+    keys = [key.strip() for key in text.split(",") if key.strip()]
+    if not keys:
+        raise RuntimeError("GOOGLE_API_KEYS in .env has no keys in it (see .env.example)")
+    return keys
+
+
+GOOGLE_API_KEYS = _gemini_api_keys()
 LLM_MODEL = _required("LLM_MODEL")
 
 
