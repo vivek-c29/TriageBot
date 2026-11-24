@@ -4,6 +4,10 @@
 # Local data: SQLite checkpoints and the Chroma index (rebuilt with python scripts/rebuild_index.py)
 data/
 
+# Evaluation (Phase 7): the dataset has no licence file, so it stays local; results are rebuilt from it
+eval/data/
+eval/results/
+
 # Python
 .venv/
 __pycache__/
