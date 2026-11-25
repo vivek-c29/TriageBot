@@ -195,9 +195,9 @@ def updates(monkeypatch):
     """Replace slack_ui.update with a recorder; the test gets the list of edited messages."""
     recorded = []
 
-    def fake_update(channel, ts, text):
+    def fake_update(channel, ts, text, buttons=None):
         """Remember the edit instead of printing it."""
-        recorded.append({"channel": channel, "ts": ts, "text": text})
+        recorded.append({"channel": channel, "ts": ts, "text": text, "buttons": buttons})
 
     monkeypatch.setattr(slack_ui, "update", fake_update)
     return recorded

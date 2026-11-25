@@ -42,6 +42,7 @@ def new_state(channel, thread_ts, reporter_id, text):
         "waiting_for": None,
         "approval_msg_ts": None,
         "decision": None,
+        "edited_by": None,
         "jira_key": None,
         "outcome": None,
     }
@@ -73,6 +74,41 @@ def shorten(text, limit):
     if " " in cut:
         return cut.rsplit(" ", 1)[0].rstrip()
     return text[:limit]  # one very long word: just cut it
+
+
+EDITABLE_FIELDS = list(slack_ui.EDIT_TEXT_FIELDS) + ["priority"]  # what the Edit form may change in a draft
+
+
+def edit_changes(submitted, draft):
+    """Clean the values from the Edit form and keep only the fields the approver really changed."""
+    changes = {}
+    for field in EDITABLE_FIELDS:
+        value = (submitted.get(field) or "").strip()
+        if field not in ("summary", "priority") and not value:
+            value = slack_ui.NOT_PROVIDED  # an emptied field means "unknown", like in the LLM's drafts
+        # Compare with spaces trimmed on both sides: extra spaces around the LLM's text are not a change.
+        if value != draft[field].strip():
+            changes[field] = value
+    return changes
+
+
+def edit_errors(changes):
+    """Check an approver's changes in code: {} if they are fine, else {field: error text}."""
+    # app.py shows these errors in the Edit form; wait_for_approval checks again before anything changes.
+    # Only changed fields are checked, so a long text the LLM wrote is kept even if it is over the limit.
+    errors = {}
+    for field, value in changes.items():
+        if field == "priority":
+            if value not in llm.PRIORITIES:
+                errors[field] = slack_ui.priority_invalid_text()
+        elif field == "summary":
+            if not value:
+                errors[field] = slack_ui.summary_empty_text()
+            elif len(value) > config.SUMMARY_MAX_CHARS:
+                errors[field] = slack_ui.field_too_long_text(config.SUMMARY_MAX_CHARS)
+        elif len(value) > config.EDIT_FIELD_MAX_CHARS:
+            errors[field] = slack_ui.field_too_long_text(config.EDIT_FIELD_MAX_CHARS)
+    return errors
 
 
 # --- Nodes: classify and the duplicate check ---
@@ -217,12 +253,36 @@ def send_for_approval(state):
 
 
 def wait_for_approval(state):
-    """Pause until an approver decides: {"decision": "approve" | "reject", "by": "U123"}."""
+    """Pause until an approver decides: approve, reject, or edit ({"decision": "edit", "by", "changes": {field: value}})."""
     decision = interrupt("approval")  # first line, see wait_for_reply
-    if not isinstance(decision, dict) or decision.get("decision") not in ("approve", "reject"):
+    if not isinstance(decision, dict) or decision.get("decision") not in ("approve", "reject", "edit"):
         raise ValueError(f"Unexpected approval decision: {decision!r}")
+    if decision["decision"] == "edit":
+        # app.py already checked; this is a safety net: only editable fields, and only valid values.
+        changes = decision.get("changes")
+        if not isinstance(changes, dict) or not changes or set(changes) - set(EDITABLE_FIELDS) or edit_errors(changes):
+            raise ValueError(f"Invalid edit: {decision!r}")
     logger.info("thread=%s wait_for_approval: %s by %s", state["thread_ts"], decision["decision"], decision["by"])
     return {"decision": decision, "waiting_for": None}
+
+
+def apply_edit(state):
+    """Put the approver's changes into the draft and update the card; then wait for a decision again."""
+    edit = state["decision"]
+    draft = dict(state["draft"])  # a copy: never change the saved state in place
+    if "priority" in edit["changes"]:
+        # The LLM's reason no longer fits the new priority, so code replaces it.
+        draft["priority_reason"] = slack_ui.priority_changed_reason(draft["priority"])
+    draft.update(edit["changes"])  # labels and the other fields stay as they are
+    edited = {**state, "draft": draft, "edited_by": edit["by"]}  # the state as it will be, to build the card
+    slack_ui.update(
+        config.APPROVAL_CHANNEL_ID,
+        state["approval_msg_ts"],
+        slack_ui.approval_card_text(edited),
+        buttons=slack_ui.approval_buttons(state["thread_ts"]),  # keep the buttons: the decision is still open
+    )
+    logger.info("thread=%s apply_edit: by %s, changed %s", state["thread_ts"], edit["by"], sorted(edit["changes"]))
+    return {"draft": draft, "edited_by": edit["by"], "waiting_for": "approval"}
 
 
 def create_ticket(state):
@@ -292,9 +352,11 @@ def route_after_check_details(state):
 
 
 def route_after_approval(state):
-    """Approve creates the ticket; reject ends without touching Jira."""
+    """Approve creates the ticket; edit changes the draft and waits again; reject ends without touching Jira."""
     if state["decision"]["decision"] == "approve":
         return "create_ticket"
+    if state["decision"]["decision"] == "edit":
+        return "apply_edit"
     return "reject"
 
 
@@ -325,6 +387,7 @@ def build_graph(checkpointer):
         ("write_draft", write_draft),
         ("send_for_approval", send_for_approval),
         ("wait_for_approval", wait_for_approval),
+        ("apply_edit", apply_edit),
         ("create_ticket", create_ticket),
         ("announce_ticket", announce_ticket),
         ("reject", reject),
@@ -343,7 +406,8 @@ def build_graph(checkpointer):
     builder.add_edge("wait_for_reply", "check_details")
     builder.add_edge("write_draft", "send_for_approval")
     builder.add_edge("send_for_approval", "wait_for_approval")
-    builder.add_conditional_edges("wait_for_approval", route_after_approval, ["create_ticket", "reject"])
+    builder.add_conditional_edges("wait_for_approval", route_after_approval, ["create_ticket", "apply_edit", "reject"])
+    builder.add_edge("apply_edit", "wait_for_approval")  # after an edit, the same card waits for a decision again
     builder.add_edge("create_ticket", "announce_ticket")
     builder.add_edge("announce_ticket", END)
     builder.add_edge("reject", END)

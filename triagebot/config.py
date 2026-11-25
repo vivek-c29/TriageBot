@@ -58,6 +58,7 @@ DUPLICATE_DISTANCE_CUTOFF = float(os.getenv("DUPLICATE_DISTANCE_CUTOFF", "0.6"))
 DUPLICATE_CANDIDATES = int(os.getenv("DUPLICATE_CANDIDATES", "5"))  # how many similar issues to fetch
 MAX_QUESTION_ROUNDS = int(os.getenv("MAX_QUESTION_ROUNDS", "2"))
 SUMMARY_MAX_CHARS = int(os.getenv("SUMMARY_MAX_CHARS", "80"))
+EDIT_FIELD_MAX_CHARS = int(os.getenv("EDIT_FIELD_MAX_CHARS", "2000"))  # longest text an approver may type into a field of the Edit form (v1.1)
 MAX_TOOL_CALLS = int(os.getenv("MAX_TOOL_CALLS", "3"))  # the agent's search budget per report (Phase 6)
 
 # How find_duplicate gathers candidates: "simple" = one vector search (Phase 3), "agent" = the LLM's own searches (Phase 6).

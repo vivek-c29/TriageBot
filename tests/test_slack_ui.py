@@ -40,7 +40,7 @@ def test_real_mode_uses_the_slack_client(monkeypatch):
     assert kwargs["thread_ts"] is None
     section, actions = kwargs["blocks"]
     assert section["text"]["text"] == "card text"
-    assert [button["action_id"] for button in actions["elements"]] == ["approve", "reject"]
+    assert [button["action_id"] for button in actions["elements"]] == ["approve", "edit", "reject"]
     assert all(button["value"] == THREAD_TS for button in actions["elements"])
 
     # A plain thread reply: no blocks.
@@ -55,3 +55,25 @@ def test_real_mode_uses_the_slack_client(monkeypatch):
     # The thread reference is a real Slack link.
     assert slack_ui.thread_reference("C_BUGS", THREAD_TS).startswith("https://")
     assert calls[3] == ("permalink", {"channel": "C_BUGS", "message_ts": THREAD_TS})
+
+
+def test_real_mode_edit_card_and_form(monkeypatch):
+    """v1.1: an edit WITH buttons keeps them (Block Kit), and the Edit form opens with views_open."""
+    calls = []
+    fake_client = SimpleNamespace(
+        chat_update=lambda **kwargs: calls.append(("update", kwargs)),
+        views_open=lambda **kwargs: calls.append(("views_open", kwargs)),
+    )
+    monkeypatch.setattr(slack_ui, "_client", fake_client)
+
+    slack_ui.update("C_APPROVALS", "ts-card", "edited card", buttons=slack_ui.approval_buttons(THREAD_TS))
+    kind, kwargs = calls[0]
+    assert kind == "update"
+    assert kwargs["text"] == "edited card"
+    section, actions = kwargs["blocks"]
+    assert section["text"]["text"] == "edited card"
+    assert [button["action_id"] for button in actions["elements"]] == ["approve", "edit", "reject"]
+
+    view = {"type": "modal", "title": {"type": "plain_text", "text": "Edit ticket draft"}}
+    slack_ui.open_modal("trigger-1", view)
+    assert calls[1] == ("views_open", {"trigger_id": "trigger-1", "view": view})

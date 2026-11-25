@@ -117,7 +117,7 @@ def test_approve_creates_once(fake, posts, updates, triage):
     assert state["waiting_for"] == "approval"
     cards = [post for post in posts if post["channel"] == config.APPROVAL_CHANNEL_ID]
     assert len(cards) == 1
-    assert [button["action_id"] for button in cards[0]["buttons"]] == ["approve", "reject"]
+    assert [button["action_id"] for button in cards[0]["buttons"]] == ["approve", "edit", "reject"]
     assert state["approval_msg_ts"] == "ts-" + str(posts.index(cards[0]) + 1)
 
     state = resume(triage, APPROVE)

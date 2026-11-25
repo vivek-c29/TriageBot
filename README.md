@@ -114,7 +114,7 @@ write draft → approval card → *(wait for a click)* → create ticket or reje
 
 ```
 TriageBot/
-├── app.py                        # Slack bot (Socket Mode): message events, 4 buttons, who may click
+├── app.py                        # Slack bot (Socket Mode): message events, buttons, Edit form, who may click
 ├── cli.py                        # the same workflow in the terminal, without Slack (--resume <thread_ts>)
 │
 ├── triagebot/
@@ -139,10 +139,11 @@ TriageBot/
 │   ├── run_eval.py               # runs vector / simple / agent, resumes, prints the report
 │   └── README.md                 # method, rules and how to reproduce the numbers
 │
-├── tests/                        # 52 pytest tests, all with fakes
+├── tests/                        # 67 pytest tests, all with fakes
 │   ├── conftest.py               # fake .env values, fake Gemini / Jira / Chroma / Slack
 │   ├── test_graph.py             # not a bug, follow-up questions and rounds, resume after a reply
 │   ├── test_duplicates_and_approval.py   # duplicate question, approve, reject
+│   ├── test_edit.py              # Edit button: form, checks, apply_edit loop
 │   ├── test_agent.py             # tool cap, bad calls, invented keys, Jira failure
 │   ├── test_app.py               # Slack routing and who may click
 │   ├── test_retries.py           # read vs write retry rules, timeouts
@@ -314,7 +315,7 @@ project means wrong Jira credentials: Jira returns an empty list, not an error.
 ## Running
 
 ```bash
-pytest -q                            # 52 tests, all fakes: no .env or API quota needed
+pytest -q                            # 67 tests, all fakes: no .env or API quota needed
 python cli.py                        # the workflow in the terminal (--resume <thread_ts> to continue)
 python app.py                        # the Slack bot; wait for "Bolt app is running!"
 ```

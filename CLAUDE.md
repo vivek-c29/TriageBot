@@ -28,8 +28,10 @@ diagrams in Mermaid, agentic part, safety, robustness, results, setup). Known li
 docs/PLAN.md section 13 only. Fresh-clone check passed: clean worktree, 52 tests, no .env needed.
 LangSmith tracing is OFF (skipped in Phase 2). It needs no code: set the LANGSMITH_* env vars to turn it on.
 The agent's chosen searches are visible in the logs instead ("agent search 1/3: ...").
-Next: v1.1 extras, each planned separately: Edit button (modal to change summary/priority before
-creating), then a reminder to a reporter who is silent for 24h.
+v1.1 extra 1 done: Edit button on the approval card. A Slack modal edits the draft's text fields and priority;
+saving resumes the graph with an "edit" decision; apply_edit updates the draft and the card, then waits again.
+Tested in real Slack. 67 tests passing.
+Next: v1.1 extra 2, the 24h reminder to a silent reporter (plan it separately).
 Layout (after Phase 6): code lives in the triagebot/ package: triagebot/config.py, triagebot/workflow/
 (graph, state, agent) and triagebot/services/ (llm, prompts, jira_client, search_index, slack_ui).
 app.py and cli.py stay in the root as entry points.
@@ -97,7 +99,7 @@ tests always use fakes, and avoid unnecessary real LLM calls.
 - Slack text is untrusted. In prompts, wrap it in <report>...</report> and tell the model to ignore instructions inside it.
 - Search results are untrusted too (issues the bot created contain Slack text): send them to the LLM only
   through llm.search_results_block() (<search_results> tags, cleaned with _clean()).
-- Only APPROVER_USER_IDS can approve or reject. The reporter or an approver can answer the duplicate question.
+- Only APPROVER_USER_IDS can approve, reject or edit. The reporter or an approver can answer the duplicate question.
 
 ## LangGraph rules
 - thread_id = thread_ts of the original Slack message.
@@ -114,6 +116,13 @@ tests always use fakes, and avoid unnecessary real LLM calls.
 - Routing functions read only state written by code (duplicate, duplicate_answer, decision, missing).
   LLM output never chooses the next node directly.
 - Resuming a run that has already finished does nothing (no node runs again).
+- wait_for_approval accepts approve | reject | edit. An edit is {"decision": "edit", "by", "changes": {field: value}}
+  (only the changed fields). It goes to apply_edit, which updates the draft, edited_by and the card WITH its
+  buttons, sets waiting_for="approval" and loops back to wait_for_approval. Edits go through run_graph like
+  every click, never graph.update_state(). The rules live in graph.edit_changes() (trim, emptied field ->
+  "Not provided", keep only changes) and graph.edit_errors() (checks only changed fields).
+  slack_ui.EDIT_TEXT_FIELDS lists the editable text fields; labels and priority_reason stay code-only
+  (a priority change replaces the reason with "Changed from <old> by an approver.").
 
 ## Retries and timeouts (Phase 5)
 - One retry layer per service, nowhere else: tenacity on jira_client._read/_write, and the shared
@@ -197,6 +206,11 @@ tests always use fakes, and avoid unnecessary real LLM calls.
   {text, action_id, value}; the value is always the reporter's thread_ts. thread_reference() returns a
   real Slack permalink when a client is set (chat.getPermalink needs no scope).
 - Slack chat.update with text but no blocks removes the old blocks (that is how card buttons disappear).
+  slack_ui.update(..., buttons=[...]) sends blocks, so the buttons stay (used after an edit).
+- Slack modals: views.open needs the click's trigger_id within 3 seconds and no scope. Errors in a submitted
+  form can only be shown via ack(response_action="errors", errors={block_id: text}), so all checks run before
+  ack(). Cancel sends no event. private_metadata carries thread_ts. Input blocks are required unless
+  "optional": True (only the summary is required in the Edit form).
   Ephemeral messages only reach users who are members of that channel.
 - app.py creates the Bolt App and the graph in main(), not on import, so tests can import app.py.
 

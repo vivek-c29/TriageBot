@@ -122,8 +122,8 @@ BUTTON_WAITS = {
 
 
 def can_click(action_id, user_id, state):
-    """Permission check in code: approvers decide; the reporter or an approver answers the duplicate question."""
-    if action_id in ("approve", "reject"):
+    """Permission check in code: approvers decide and edit; the reporter or an approver answers the duplicate question."""
+    if action_id in ("approve", "reject", "edit"):
         return user_id in config.APPROVER_USER_IDS
     if action_id in ("dup_same", "dup_different"):
         return user_id == state["reporter_id"] or user_id in config.APPROVER_USER_IDS
@@ -172,6 +172,75 @@ def handle_button(ack, body, action):
         slack_ui.post_ephemeral(channel, reply_thread, user_id, slack_ui.already_handled_text())
 
 
+# --- The Edit button (v1.1): the click opens a form; saving the form resumes the graph ---
+
+def handle_edit_click(ack, body, action):
+    """Handle a click on Edit: ack, check the approver and that the card is still open, then open the form."""
+    ack()  # FIRST, like every button
+    thread_ts = action["value"]
+    user_id = body["user"]["id"]
+    channel = body["channel"]["id"]
+    values = triage.get_state(run_config(thread_ts)).values
+    if not can_click("edit", user_id, values):
+        logger.info("thread=%s edit click by %s: not allowed", thread_ts, user_id)
+        slack_ui.post_ephemeral(channel, None, user_id, slack_ui.only_approvers_text())
+        return
+    if values.get("waiting_for") != "approval":
+        logger.info("thread=%s edit click by %s: already handled", thread_ts, user_id)
+        slack_ui.post_ephemeral(channel, None, user_id, slack_ui.already_handled_text())
+        return
+    logger.info("thread=%s edit click by %s: opening the form", thread_ts, user_id)
+    try:
+        # Only quick local reads happened above: Slack accepts the trigger_id for just 3 seconds.
+        slack_ui.open_modal(body["trigger_id"], slack_ui.edit_modal(values))
+    except Exception:
+        logger.exception("thread=%s could not open the edit form", thread_ts)
+        slack_ui.post_ephemeral(channel, None, user_id, slack_ui.edit_form_failed_text())
+
+
+def edit_values(view):
+    """Read what the approver submitted in the Edit form: {draft field: value}."""
+    fields = view["state"]["values"]  # {block_id: {action_id: {...}}}; each block_id is a draft field
+    submitted = {}
+    for field in slack_ui.EDIT_TEXT_FIELDS:
+        submitted[field] = fields[field][slack_ui.INPUT_ACTION_ID]["value"]  # None if the box was emptied
+    selected = fields["priority"][slack_ui.INPUT_ACTION_ID]["selected_option"]
+    submitted["priority"] = selected["value"] if selected else None
+    return submitted
+
+
+def handle_edit_submit(ack, body, view):
+    """Handle Save in the Edit form: check everything, show errors in the form, or close it and resume the graph."""
+    thread_ts = view["private_metadata"]  # the form carries the report's thread_ts, like a button's value
+    user_id = body["user"]["id"]
+    values = triage.get_state(run_config(thread_ts)).values
+
+    # Errors can only be shown in the form through ack(), so every check comes before it.
+    if not can_click("edit", user_id, values):
+        ack(response_action="errors", errors={"summary": slack_ui.only_approvers_text()})
+        return
+    if values.get("waiting_for") != "approval":
+        ack(response_action="errors", errors={"summary": slack_ui.already_handled_text()})
+        return
+    changes = graph.edit_changes(edit_values(view), values["draft"])
+    errors = graph.edit_errors(changes)
+    if errors:
+        ack(response_action="errors", errors=errors)
+        return
+    if not changes:
+        ack()  # nothing changed: just close the form
+        logger.info("thread=%s edit by %s: nothing changed", thread_ts, user_id)
+        return
+
+    ack()  # closes the form
+    logger.info("thread=%s edit saved by %s: %s", thread_ts, user_id, sorted(changes))
+    edit = {"decision": "edit", "by": user_id, "changes": changes}
+    if not run_graph(thread_ts, Command(resume=edit), expected_waiting_for="approval"):
+        # Someone decided in the moment between the check above and taking the lock.
+        logger.info("thread=%s edit by %s: already handled", thread_ts, user_id)
+        slack_ui.post_ephemeral(config.APPROVAL_CHANNEL_ID, None, user_id, slack_ui.already_handled_text())
+
+
 def main():
     """Connect to Slack with Socket Mode and handle events until stopped with Ctrl+C."""
     global triage
@@ -184,6 +253,8 @@ def main():
     app.event("message")(handle_message)
     for action_id in BUTTON_WAITS:
         app.action(action_id)(handle_button)
+    app.action("edit")(handle_edit_click)  # Edit opens a form instead of resuming the graph
+    app.view(slack_ui.EDIT_CALLBACK_ID)(handle_edit_submit)  # Save in that form
     try:
         SocketModeHandler(app, config.SLACK_APP_TOKEN).start()  # blocks until Ctrl+C
     except KeyboardInterrupt:

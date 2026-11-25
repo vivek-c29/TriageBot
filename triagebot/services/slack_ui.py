@@ -7,6 +7,7 @@ the tests) they are printed to the terminal instead.
 import time
 
 from triagebot import config
+from triagebot.services import llm
 
 # Fixed follow-up questions (docs/PLAN.md section 4). They come from code, not from the LLM,
 # so they are always the same and easy to test.
@@ -70,13 +71,27 @@ def post_ephemeral(channel, thread_ts, user_id, text):
     _client.chat_postEphemeral(channel=channel, thread_ts=thread_ts, user=user_id, text=text)
 
 
-def update(channel, ts, text):
-    """Replace the text of an earlier message and remove its buttons."""
+def update(channel, ts, text, buttons=None):
+    """Replace the text of an earlier message; its buttons disappear unless new ones are given."""
     if _client is None:
         print(f"\n[TriageBot edits message {ts} in channel {channel}]\n{text}")
+        if buttons:
+            print("  ".join(f"[{button['text']}]" for button in buttons))
+        return
+    if buttons:
+        _client.chat_update(channel=channel, ts=ts, text=text, blocks=_blocks(text, buttons))
         return
     # New text without blocks: Slack then removes the old blocks, so the buttons disappear.
     _client.chat_update(channel=channel, ts=ts, text=text)
+
+
+def open_modal(trigger_id, view):
+    """Open a pop-up form (a modal) for the user who clicked; trigger_id comes from that click."""
+    if _client is None:
+        print(f"\n[TriageBot opens a form: {view['title']['text']}]")
+        return
+    # Slack accepts a trigger_id for only 3 seconds after the click.
+    _client.views_open(trigger_id=trigger_id, view=view)
 
 
 # --- Buttons. Their value is always the reporter's thread_ts, so a click can find the right conversation. ---
@@ -90,9 +105,10 @@ def duplicate_buttons(thread_ts):
 
 
 def approval_buttons(thread_ts):
-    """The two buttons on the approval card."""
+    """The three buttons on the approval card."""
     return [
         {"text": "Create ticket", "action_id": "approve", "value": thread_ts},
+        {"text": "Edit", "action_id": "edit", "value": thread_ts},
         {"text": "Reject", "action_id": "reject", "value": thread_ts},
     ]
 
@@ -207,6 +223,9 @@ def approval_card_text(state):
     ]
     if state["missing"]:
         lines.append("⚠️ Needs more info")
+    # .get(): reports saved before the Edit button existed have no "edited_by" in their state.
+    if state.get("edited_by"):
+        lines.append(f"✏️ Edited by <@{state['edited_by']}>")
     return "\n".join(lines)
 
 
@@ -218,6 +237,100 @@ def card_created_text(card_text, key, approver_id):
 def card_rejected_text(card_text, approver_id):
     """The approval card after Reject: the same draft plus a status line (the edit removes the buttons)."""
     return f"{card_text}\n❌ Rejected by <@{approver_id}>"
+
+
+# --- The Edit form (a Slack modal) for the approval card (v1.1) ---
+
+EDIT_CALLBACK_ID = "edit_draft"  # app.py listens for submissions of this form
+INPUT_ACTION_ID = "input"  # every field of the form uses this action_id; its block_id is the draft field's name
+
+# The text fields of the draft an approver may change, in form order: draft field -> (label, several lines?).
+# The priority is a dropdown (below). Labels and the priority reason are set by code, never in the form.
+EDIT_TEXT_FIELDS = {
+    "summary": ("Summary", False),
+    "description": ("Description", True),
+    "steps_to_reproduce": ("Steps to reproduce", True),
+    "expected": ("Expected", True),
+    "actual": ("Actual", True),
+    "environment": ("Environment", False),
+}
+NOT_PROVIDED = "Not provided"  # what the draft says when something is unknown (the LLM uses the same words)
+
+
+def _option(text):
+    """One choice in a Slack dropdown."""
+    return {"text": {"type": "plain_text", "text": text}, "value": text}
+
+
+def _text_input(field, value):
+    """One text box of the Edit form, filled in with the draft's current value."""
+    label, multiline = EDIT_TEXT_FIELDS[field]
+    element = {"type": "plain_text_input", "action_id": INPUT_ACTION_ID, "initial_value": value, "multiline": multiline}
+    if field == "summary":
+        element["max_length"] = config.SUMMARY_MAX_CHARS  # Slack stops typing at the limit
+    # The other fields are checked in graph.edit_errors() instead, and only when changed: a long text the
+    # LLM wrote must still open in the form.
+    return {
+        "type": "input",
+        "block_id": field,
+        "label": {"type": "plain_text", "text": label},
+        "element": element,
+        # Slack requires every box unless it is optional. Only the summary is required; an emptied
+        # field becomes "Not provided" (graph.edit_changes).
+        "optional": field != "summary",
+    }
+
+
+def edit_modal(state):
+    """The Edit form, filled in with the draft's current text fields and priority."""
+    draft = state["draft"]
+    blocks = [_text_input(field, draft[field]) for field in EDIT_TEXT_FIELDS]
+    priority = {
+        "type": "input",
+        "block_id": "priority",
+        "label": {"type": "plain_text", "text": "Priority"},
+        "element": {
+            "type": "static_select",
+            "action_id": INPUT_ACTION_ID,
+            "options": [_option(priority) for priority in llm.PRIORITIES],
+            "initial_option": _option(draft["priority"]),
+        },
+    }
+    blocks.insert(1, priority)  # right after the summary
+    return {
+        "type": "modal",
+        "callback_id": EDIT_CALLBACK_ID,
+        "private_metadata": state["thread_ts"],  # which report this form is about (like a button's value)
+        "title": {"type": "plain_text", "text": "Edit ticket draft"},
+        "submit": {"type": "plain_text", "text": "Save"},
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "blocks": blocks,
+    }
+
+
+def summary_empty_text():
+    """Error under the summary field in the Edit form."""
+    return "The summary can't be empty."
+
+
+def field_too_long_text(limit):
+    """Error under a text field of the Edit form."""
+    return f"Keep this to {limit} characters or fewer."
+
+
+def edit_form_failed_text():
+    """Private reply when Slack refused to open the Edit form (e.g. the click was too long ago)."""
+    return "I couldn't open the edit form. Please click Edit again."
+
+
+def priority_invalid_text():
+    """Error under the priority field in the Edit form."""
+    return "Pick one of the priorities in the list."
+
+
+def priority_changed_reason(old_priority):
+    """Replaces the LLM's priority reason when an approver changes the priority (shown on the card and in Jira)."""
+    return f"Changed from {old_priority} by an approver."
 
 
 # --- Texts written to Jira. Jira can't show <@U123> mentions, so these use the plain user ID. ---

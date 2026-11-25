@@ -59,6 +59,10 @@ class BugDetails(BaseModel):
     actual: str | None = Field(description="What actually happened; null if not stated")
 
 
+# Jira's priorities, highest first. The draft (below) and the Edit modal (slack_ui.py) both use this list.
+PRIORITIES = ("Highest", "High", "Medium", "Low")
+
+
 class TicketDraft(BaseModel):
     """A Jira ticket draft. Code adds the labels afterwards."""
 
@@ -69,7 +73,8 @@ class TicketDraft(BaseModel):
     actual: str = Field(description="Actual behaviour, or 'Not provided'")
     environment: str = Field(description="Device, OS, browser or app version, or 'Not provided'")
     # Literal = Gemini may only answer one of these four words, so the value always matches Jira's priorities.
-    priority: Literal["Highest", "High", "Medium", "Low"] = Field(description="Priority from the rubric")
+    # Literal[PRIORITIES] means the same as Literal["Highest", "High", "Medium", "Low"].
+    priority: Literal[PRIORITIES] = Field(description="Priority from the rubric")
     priority_reason: str = Field(description="One sentence explaining the priority")
 
 

@@ -81,7 +81,7 @@ Each box is one **node** (one Python function) in the LangGraph graph. "(wait)" 
 | Duplicate confirmed | reporter's thread | `🔗 Linked to PROJ-12 and added your report as a comment. Follow it here: <url>` |
 | Missing details | reporter's thread | `To make a good ticket I need a bit more info:` + one bullet per missing item + `Just reply in this thread.` |
 | Sent for approval | reporter's thread | `📝 I drafted a ticket and sent it to the team for review.` |
-| Approval card | `#bug-approvals` | Title `🐞 New bug ticket draft`, then: summary, priority + reason, environment, steps, expected vs actual, labels, reporter `<@USER>`, link to the Slack thread, and `⚠️ Needs more info` if details are still missing. Buttons **[Create ticket] [Reject]** |
+| Approval card | `#bug-approvals` | Title `🐞 New bug ticket draft`, then: summary, priority + reason, environment, steps, expected vs actual, labels, reporter `<@USER>`, link to the Slack thread, and `⚠️ Needs more info` if details are still missing. Buttons **[Create ticket] [Edit] [Reject]**; after an edit, a line `✏️ Edited by <@USER>` (v1.1) |
 | Ticket created | reporter's thread | `✅ Created PROJ-23: <url>` |
 | Card after create | `#bug-approvals` (same card, edited) | `✅ Created PROJ-23 · approved by <@APPROVER>`, buttons removed |
 | Rejected | reporter's thread | `The team reviewed this and won't create a ticket right now (reviewed by <@APPROVER>).` |
@@ -121,7 +121,8 @@ One state exists per Slack thread. LangGraph saves it to SQLite after every node
 | `draft` | dict | The ticket draft (see TicketDraft below) |
 | `waiting_for` | str or None | `"reporter_reply"`, `"duplicate_answer"`, `"approval"` or None. Tells `app.py` what a paused graph is waiting for. |
 | `approval_msg_ts` | str or None | ts of the approval card, so we can edit it later |
-| `decision` | dict or None | `{"decision": "approve" or "reject", "by": "U123"}` from the approver's click |
+| `decision` | dict or None | `{"decision": "approve" or "reject", "by": "U123"}` from the approver's click, or `{"decision": "edit", "by": "U123", "changes": {field: value}}` from the Edit form (v1.1) |
+| `edited_by` | str or None | The last approver who changed the draft with the Edit button (v1.1) |
 | `jira_key` | str or None | e.g. `"PROJ-23"` once created. Also used to make sure we never create twice. |
 | `outcome` | str or None | `"not_bug"`, `"duplicate"`, `"created"` or `"rejected"` |
 
@@ -194,9 +195,15 @@ Agent version (Phase 6) replaces steps 1–2: the LLM runs its own searches with
 - Sets `waiting_for = "approval"`.
 
 ### wait_for_approval (code, pauses)
-- `decision = interrupt("approval")`. The decision looks like `{"decision": "approve" | "reject", "by": "U123"}`.
+- `decision = interrupt("approval")`. The decision looks like `{"decision": "approve" | "reject", "by": "U123"}`, or an edit (v1.1): `{"decision": "edit", "by": "U123", "changes": {field: value}}`. An edit with an unknown field, no changes or an invalid value raises (a safety net; app.py checks first).
 - Saves the decision in `decision` and sets `waiting_for = None`.
-- **Next:** approve → `create_ticket`. Reject → `reject`.
+- **Next:** approve → `create_ticket`. Edit → `apply_edit`. Reject → `reject`.
+
+### apply_edit (code, v1.1)
+- Puts the approver's changes into the draft: only the fields that changed; an emptied field becomes "Not provided". Labels stay as they are.
+- If the priority changed, code replaces `priority_reason` with "Changed from <old> by an approver."
+- Updates the card **with its buttons**; sets `edited_by` and `waiting_for = "approval"`.
+- **Next:** always `wait_for_approval` (the same card waits for a decision again).
 
 ### create_ticket (code, Jira write after a human click)
 - If `jira_key` is already set, do nothing. This is the double-create guard.
@@ -260,6 +267,16 @@ on button click (dup_same, dup_different, approve, reject):
     with the lock for this thread_ts:
         if waiting_for does not match this button: ephemeral "This was already handled." and stop
         resume the graph with the answer
+
+on Edit click (v1.1):
+    ack(); approvers only; if waiting_for != "approval": ephemeral "This was already handled."
+    otherwise open the form with views.open(trigger_id)  # Slack allows only 3 seconds after the click
+
+on Edit form submit (v1.1):
+    check approver, still waiting for approval, and graph.edit_errors(changes) BEFORE ack()
+        (errors can only be shown in the form through ack)
+    no changes: ack() and stop
+    ack(), then run_graph(thread_ts, Command(resume=edit), expected_waiting_for="approval")
 ```
 
 **Locks:** use `locks = defaultdict(threading.Lock)` and `with locks[thread_ts]:` around every graph call. Bolt runs handlers in parallel threads, so a fast double click could otherwise run two resumes at the same time. With the lock, the second click finds `waiting_for` already cleared and gets "already handled".
@@ -276,16 +293,16 @@ Entry points (`app.py`, `cli.py`) are in the root. All other code is in one pack
 
 | File | What it does | ~Lines |
 |---|---|---|
-| `triagebot/config.py` | Loads `.env` with python-dotenv and exposes plain variables. Required secrets fail with a clear message naming the missing key. Tunable settings have defaults: `DB_PATH`, `CHROMA_PATH`, `DUPLICATE_DISTANCE_CUTOFF`, `DUPLICATE_CANDIDATES`, `MAX_QUESTION_ROUNDS`, `SUMMARY_MAX_CHARS`, `MAX_TOOL_CALLS` (default 3), `DEDUPE_MODE` (`simple` or `agent`; anything else stops with an error), plus the retry and timeout settings (`RETRY_*`, `JIRA_TIMEOUT_SECONDS`, `LLM_TIMEOUT_SECONDS`), and `GOOGLE_API_KEYS` (optional list of Gemini keys; falls back to `GOOGLE_API_KEY`). | 40 |
+| `triagebot/config.py` | Loads `.env` with python-dotenv and exposes plain variables. Required secrets fail with a clear message naming the missing key. Tunable settings have defaults: `DB_PATH`, `CHROMA_PATH`, `DUPLICATE_DISTANCE_CUTOFF`, `DUPLICATE_CANDIDATES`, `MAX_QUESTION_ROUNDS`, `SUMMARY_MAX_CHARS`, `EDIT_FIELD_MAX_CHARS` (default 2000, v1.1), `MAX_TOOL_CALLS` (default 3), `DEDUPE_MODE` (`simple` or `agent`; anything else stops with an error), plus the retry and timeout settings (`RETRY_*`, `JIRA_TIMEOUT_SECONDS`, `LLM_TIMEOUT_SECONDS`), and `GOOGLE_API_KEYS` (optional list of Gemini keys; falls back to `GOOGLE_API_KEY`). | 40 |
 | `triagebot/workflow/state.py` | The `TriageState` TypedDict (section 5) | 25 |
 | `triagebot/services/prompts.py` | Prompt texts: classify, duplicate judge, extract details, write draft, duplicate investigator (Phase 6) | 90 |
-| `triagebot/services/llm.py` | Pydantic models + one function per LLM task: `classify()`, `judge_duplicate()`, `extract_details()`, `write_draft()`; for the agent: `SEARCH_TOOLS`, `start_investigation()`, `agent_step()` (one Gemini call with the tools), `search_results_block()`; `_call_gemini()` (switches to the next API key on a 429), `is_rate_limited()` | 230 |
+| `triagebot/services/llm.py` | Pydantic models + one function per LLM task: `classify()`, `judge_duplicate()`, `extract_details()`, `write_draft()`; for the agent: `SEARCH_TOOLS`, `start_investigation()`, `agent_step()` (one Gemini call with the tools), `search_results_block()`; `_call_gemini()` (switches to the next API key on a 429), `is_rate_limited()`; `PRIORITIES` (also used by the Edit form) | 230 |
 | `triagebot/services/jira_client.py` | `search_text()` (optional `max_results`), `get_all_issues()`, `get_issue()` (read-only), `create_issue()`, `add_comment()`, `issue_url()`, `adf()`, `adf_to_text()`, `is_retryable()` (retry rule; reads and writes go through `_read`/`_write`) | 100 |
 | `triagebot/services/search_index.py` | Chroma: `sync_from_jira()`, `search_similar()`, `add_issue()`. | 60 |
 | `triagebot/workflow/agent.py` | Phase 6 duplicate investigator: `investigate()` (the tool loop with the `MAX_TOOL_CALLS` cap), `answer_tool_call()`, `run_search()` | 90 |
-| `triagebot/services/slack_ui.py` | `post()`, `update()`, card builders. **If no Slack client is set, it prints to the terminal instead**, which is what makes `cli.py` and tests work without Slack. | 120 |
+| `triagebot/services/slack_ui.py` | `post()`, `update()` (optionally keeping buttons), card builders, the Edit form (`open_modal()`, `edit_modal()`, `EDIT_TEXT_FIELDS`). **If no Slack client is set, it prints to the terminal instead**, which is what makes `cli.py` and tests work without Slack. | 120 |
 | `triagebot/workflow/graph.py` | All nodes, routing functions and `build_graph()` | 200 |
-| `app.py` | Slack Bolt in Socket Mode: message handler, 4 button handlers, `can_click()`, `run_graph()` (section 8) | 140 |
+| `app.py` | Slack Bolt in Socket Mode: message handler, 4 button handlers, the Edit click and form-submit handlers (v1.1), `can_click()`, `run_graph()` (section 8) | 140 |
 | `cli.py` | Runs the whole flow in the terminal, typing replies and approvals with `input()`. `--resume <thread_ts>` continues a paused run. | 50 |
 | `scripts/seed_jira.py` | One-off: creates 20 sample bugs in Jira | 60 |
 | `scripts/rebuild_index.py` | Rebuilds the Chroma index from Jira (`python scripts/rebuild_index.py`) | 10 |
@@ -650,7 +667,9 @@ results, setup). Fresh-clone check in a clean worktree: 52 tests pass without a 
 is in .env.example, all pins match.
 
 ### v1.1 (after the v1.0 tag): optional extras
-- An Edit button that opens a modal to change summary/priority before creating (first).
+- ✅ **Done:** an Edit button that opens a modal to change the draft's text fields (summary, description,
+  steps, expected, actual, environment) and priority before creating. Result: 67 tests; tested in real Slack
+  (edit → card updated → Create uses the edited values).
 - A reminder to the reporter after 24 hours of silence (second; needs a timestamp in the state and a background job).
 
 ---
@@ -670,3 +689,4 @@ is in .env.example, all pins match.
 - In agent mode, the duplicate check costs up to `MAX_TOOL_CALLS` + 1 LLM calls per report instead of 1, and is slower.
 - With a small cap, the agent may stop before trying the search that would have found the duplicate.
 - The judge treats a shared error code as strong evidence, so two different bugs with the same generic code may be flagged as duplicates. The reporter can still answer "different".
+- If approver B saves an edit a moment before approver A clicks Create on the card A was looking at, A approves the edited values. The card updates at once and shows "Edited by B".

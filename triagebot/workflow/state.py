@@ -20,6 +20,7 @@ class TriageState(TypedDict):
     draft: dict                  # the ticket draft: TicketDraft fields plus "labels"
     waiting_for: str | None      # "reporter_reply" | "duplicate_answer" | "approval" | None
     approval_msg_ts: str | None  # ts of the approval card, to edit it later
-    decision: dict | None        # the approver's click: {"decision": "approve" | "reject", "by": "U123"}
+    decision: dict | None        # the approver's click: {"decision": "approve" | "reject" | "edit", "by": "U123", ...}
+    edited_by: str | None        # the last approver who changed the draft with the Edit button (v1.1)
     jira_key: str | None         # e.g. "PROJ-23" once created; guards against creating twice
     outcome: str | None          # "not_bug" | "duplicate" | "created" | "rejected"
