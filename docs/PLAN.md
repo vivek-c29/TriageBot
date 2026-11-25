@@ -276,10 +276,10 @@ Entry points (`app.py`, `cli.py`) are in the root. All other code is in one pack
 
 | File | What it does | ~Lines |
 |---|---|---|
-| `triagebot/config.py` | Loads `.env` with python-dotenv and exposes plain variables. Required secrets fail with a clear message naming the missing key. Tunable settings have defaults: `DB_PATH`, `CHROMA_PATH`, `DUPLICATE_DISTANCE_CUTOFF`, `DUPLICATE_CANDIDATES`, `MAX_QUESTION_ROUNDS`, `SUMMARY_MAX_CHARS`, `MAX_TOOL_CALLS` (default 3), `DEDUPE_MODE` (`simple` or `agent`; anything else stops with an error), plus the retry and timeout settings (`RETRY_*`, `JIRA_TIMEOUT_SECONDS`, `LLM_TIMEOUT_SECONDS`). | 40 |
+| `triagebot/config.py` | Loads `.env` with python-dotenv and exposes plain variables. Required secrets fail with a clear message naming the missing key. Tunable settings have defaults: `DB_PATH`, `CHROMA_PATH`, `DUPLICATE_DISTANCE_CUTOFF`, `DUPLICATE_CANDIDATES`, `MAX_QUESTION_ROUNDS`, `SUMMARY_MAX_CHARS`, `MAX_TOOL_CALLS` (default 3), `DEDUPE_MODE` (`simple` or `agent`; anything else stops with an error), plus the retry and timeout settings (`RETRY_*`, `JIRA_TIMEOUT_SECONDS`, `LLM_TIMEOUT_SECONDS`), and `GOOGLE_API_KEYS` (optional list of Gemini keys; falls back to `GOOGLE_API_KEY`). | 40 |
 | `triagebot/workflow/state.py` | The `TriageState` TypedDict (section 5) | 25 |
 | `triagebot/services/prompts.py` | Prompt texts: classify, duplicate judge, extract details, write draft, duplicate investigator (Phase 6) | 90 |
-| `triagebot/services/llm.py` | Pydantic models + one function per LLM task: `classify()`, `judge_duplicate()`, `extract_details()`, `write_draft()`; for the agent: `SEARCH_TOOLS`, `start_investigation()`, `agent_step()` (one Gemini call with the tools), `search_results_block()` | 230 |
+| `triagebot/services/llm.py` | Pydantic models + one function per LLM task: `classify()`, `judge_duplicate()`, `extract_details()`, `write_draft()`; for the agent: `SEARCH_TOOLS`, `start_investigation()`, `agent_step()` (one Gemini call with the tools), `search_results_block()`; `_call_gemini()` (switches to the next API key on a 429), `is_rate_limited()` | 230 |
 | `triagebot/services/jira_client.py` | `search_text()` (optional `max_results`), `get_all_issues()`, `get_issue()` (read-only), `create_issue()`, `add_comment()`, `issue_url()`, `adf()`, `adf_to_text()`, `is_retryable()` (retry rule; reads and writes go through `_read`/`_write`) | 100 |
 | `triagebot/services/search_index.py` | Chroma: `sync_from_jira()`, `search_similar()`, `add_issue()`. | 60 |
 | `triagebot/workflow/agent.py` | Phase 6 duplicate investigator: `investigate()` (the tool loop with the `MAX_TOOL_CALLS` cap), `answer_tool_call()`, `run_search()` | 90 |
@@ -291,7 +291,7 @@ Entry points (`app.py`, `cli.py`) are in the root. All other code is in one pack
 | `scripts/rebuild_index.py` | Rebuilds the Chroma index from Jira (`python scripts/rebuild_index.py`) | 10 |
 | `tests/` | pytest tests, added phase by phase from Phase 2 | — |
 | `pytest.ini` | Lets pytest import the project files (`pythonpath = .`) | 3 |
-| `eval/` | `prepare.py`, `run_eval.py` (Phase 7) | — |
+| `eval/` | `prepare.py` (frozen sets + eval index), `run_eval.py` (run with resume, report), `README.md`; `data/` and `results/` are git-ignored (Phase 7) | — |
 | `data/` | `triage.db` (checkpoints) and `chroma/` (index). Git-ignored. | — |
 
 **Dependencies:** `slack-bolt`, `langgraph`, `langgraph-checkpoint-sqlite`, `langchain-google-genai` (or `langchain-openai`, pick one), `chromadb`, `httpx`, `pydantic`, `python-dotenv`, `pytest`. Add `tenacity` in Phase 5 and `rank-bm25` in Phase 7.
@@ -328,6 +328,7 @@ These are the answer to "how do you stop an AI from doing something bad?" in an 
 - Gemini free tier has per-minute rate limits → during evals, add a small sleep and retry.
 - Gemini rejects a request in the agent loop → every tool call needs exactly one answer (a `ToolMessage` with the same `tool_call_id`), and the model's reply must be appended unchanged (it carries a hidden thought signature).
 - Bot does nothing although it's running → look for an `ignoring message` log line. No line means Slack never delivered the message: check the message really was sent (e.g. from a second account). The Slack desktop app can silently stop sending ("Load new messages" banner).
+- `rebuild_index.py` prints `indexed 0 issues` although Jira has issues → wrong JIRA_EMAIL / JIRA_API_TOKEN / JIRA_BASE_URL. Jira returns an empty search result instead of 401.
 
 ---
 
@@ -609,11 +610,13 @@ This is the part where the LLM **decides its own actions**. Instead of one fixed
 **You do:** find a public duplicate-bug-report dataset. Search GitHub/Kaggle for "duplicate bug report dataset"; Eclipse, Mozilla and NetBeans datasets are common. Check that it has title, description and a "duplicate of" field.
 
 **Build** (only in `eval/`; nothing touches Slack or Jira):
-- `eval/prepare.py`: fixed random seed. Index set of ~1,000 original reports in a **separate** Chroma collection. Query set of 100 duplicates whose original is in the index, plus 100 non-duplicates. (Use 50 + 50 if free-tier rate limits hurt.)
+- Dataset: logpai/bughub Eclipse JDT (45,296 reports, 2001-2013; no licence file, so local only).
+- `eval/prepare.py`: seed 42. TEST set 50 duplicates + 50 non-duplicates (final numbers), TUNING set 50 + 50 (only for choosing thresholds). Index of 1,000 in a separate Chroma folder: every older member of each duplicate query's group, then random reports; never a query, never a label. Written once (frozen).
 - `eval/run_eval.py`: the same queries through 3 methods:
   1. **Vector only:** top-1 distance below a threshold → duplicate. Sweep the threshold 0.2–0.8 and report the best.
   2. **Simple:** Phase 3 version (vector + LLM judge).
-  3. **Agent:** Phase 6 version (tool loop), using local keyword search (BM25) instead of Jira.
+  3. **Agent:** Phase 6 version (tool loop), using local keyword search (BM25, every word must match like Jira) instead of Jira.
+- Results are saved after every query (append-only, done/pending/failed, resume by re-running, run_id manifest), so rate limits and new days never lose work.
 - Report per method: **precision, recall, F1** (counted correct only if the duplicate key is also right), **recall@5** of retrieval, **average latency**, **LLM calls/cost per report**.
 - Write every wrong answer to `eval/results/errors.csv`.
 
@@ -623,19 +626,36 @@ This is the part where the LLM **decides its own actions**. Instead of one fixed
 - Read 20 rows of `errors.csv`. Group the failures into 3–4 types (e.g. same symptom but different cause, very short reports, vague titles).
 - Set `DUPLICATE_DISTANCE_CUTOFF` based on the results.
 
+**Result (run_id 05a236c5f1b4, TEST set):**
+
+| Method | Precision | Recall | F1 | LLM calls / report |
+|---|---|---|---|---|
+| Vector only (threshold 0.35 from TUNING) | 0.59 | 0.44 | 0.51 | 0 |
+| Simple | 0.90 | 0.54 | 0.68 | 1.0 |
+| Agent | 0.90 | 0.56 | 0.69 | 3.9 |
+
+The search found the original for 43/50 duplicates, so most misses happen at the judge; the agent's extra searches found only 1 more. Simple and agent are within noise (95% intervals overlap). `DUPLICATE_DISTANCE_CUTOFF` kept at 0.6. Failure-type analysis of errors.csv: skipped.
+
 **README:** "Results" section with the table and failure types, in your own words. Report the numbers honestly, even if they're not impressive. An honest number you can explain is worth more in an interview.
 
 ---
 
-### Phase 8: Finish
+### Phase 8: Finish ✅ done (v1.0)
 
 - Read the README top to bottom as if you were a stranger. Fill gaps and make sure the setup steps work on a fresh clone.
 - Record the final demo video or GIF.
-- **Optional extras, only if everything else is done:** an Edit button that opens a modal to change summary/priority before creating, and a reminder to the reporter after 24 hours of silence.
+
+**Result:** README rewritten (architecture and API flow diagrams, agentic part, safety, robustness,
+results, setup). Fresh-clone check in a clean worktree: 52 tests pass without a .env, every config key
+is in .env.example, all pins match.
+
+### v1.1 (after the v1.0 tag): optional extras
+- An Edit button that opens a modal to change summary/priority before creating (first).
+- A reminder to the reporter after 24 hours of silence (second; needs a timestamp in the state and a background job).
 
 ---
 
-## 13. Known limitations (put these in the README honestly)
+## 13. Known limitations
 
 - If the reporter never replies, the conversation waits forever.
 - Issue statuses in the Chroma index go stale until you re-run `python scripts/rebuild_index.py`.
@@ -644,6 +664,9 @@ This is the part where the LLM **decides its own actions**. Instead of one fixed
 - A Jira write that times out after it was sent is not retried, because it may already have succeeded. The bot shows the `⚠️` message and a human checks Jira.
 - While the network is down, the `⚠️` message can't be posted either; the bot logs the failure and keeps running.
 - The bot reads text only and ignores screenshots.
+- Key rotation needs keys from different Google Cloud projects. Check Google's terms: using several projects to get more quota may not be allowed.
+- The eval uses old Eclipse reports (2001-2013) against an index of 1,000, with 100 TEST queries: a small sample, and longer, more technical text than Slack messages. Numbers are a comparison, not the bot's real accuracy.
+- The judge is the main weakness: it rejects many true duplicates that the search found (recall about 0.55).
 - In agent mode, the duplicate check costs up to `MAX_TOOL_CALLS` + 1 LLM calls per report instead of 1, and is slower.
 - With a small cap, the agent may stop before trying the search that would have found the duplicate.
 - The judge treats a shared error code as strong evidence, so two different bugs with the same generic code may be flagged as duplicates. The reporter can still answer "different".

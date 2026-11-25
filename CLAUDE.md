@@ -18,10 +18,18 @@ Phase 5 done: tenacity retries for Jira and Gemini (one layer each), timeouts, r
 tests for retries, error fallback and prompt injection.
 Phase 6 done: agent.py duplicate investigator (DEDUPE_MODE=agent): the LLM picks its own searches with two
 read-only tools, capped by MAX_TOOL_CALLS (default 3) in code; every issue found goes to the same judge.
-35 tests passing.
+Phase 7 done: eval/ (prepare.py, run_eval.py, README.md). Eclipse JDT (logpai/bughub), TEST 50+50 queries,
+index 1,000. Precision / recall / F1: vector 0.59/0.44/0.51, simple 0.90/0.54/0.68, agent 0.90/0.56/0.69
+(agent ~4x the LLM calls; simple vs agent within noise). Search found the original 43/50; most misses are
+the judge. DUPLICATE_DISTANCE_CUTOFF kept at 0.6 (0.5 keeps the same originals with a few fewer judge calls).
+52 tests passing.
+Phase 8 done (v1.0): README rewritten for a stranger (demo placeholder, architecture and API flow
+diagrams in Mermaid, agentic part, safety, robustness, results, setup). Known limitations stay in
+docs/PLAN.md section 13 only. Fresh-clone check passed: clean worktree, 52 tests, no .env needed.
 LangSmith tracing is OFF (skipped in Phase 2). It needs no code: set the LANGSMITH_* env vars to turn it on.
 The agent's chosen searches are visible in the logs instead ("agent search 1/3: ...").
-Next: Phase 7.
+Next: v1.1 extras, each planned separately: Edit button (modal to change summary/priority before
+creating), then a reminder to a reporter who is silent for 24h.
 Layout (after Phase 6): code lives in the triagebot/ package: triagebot/config.py, triagebot/workflow/
 (graph, state, agent) and triagebot/services/ (llm, prompts, jira_client, search_index, slack_ui).
 app.py and cli.py stay in the root as entry points.
@@ -120,6 +128,10 @@ tests always use fakes, and avoid unnecessary real LLM calls.
   before writing a retry rule.
 - All limits come from config.py: RETRY_ATTEMPTS, RETRY_INITIAL_WAIT_SECONDS, RETRY_MAX_WAIT_SECONDS,
   RETRY_MAX_TOTAL_SECONDS, JIRA_TIMEOUT_SECONDS, LLM_TIMEOUT_SECONDS.
+- Key rotation: config.GOOGLE_API_KEYS ("k1,k2" in .env, keys from different Google Cloud projects;
+  falls back to GOOGLE_API_KEY). llm._call_gemini switches to the next key at once only on a 429 and
+  stays there; if all keys are limited it raises the real error for tenacity. Never log a key, only its
+  position. app.py and cli.py then show slack_ui.rate_limited_text(error) instead of the general ⚠️ text.
 
 ## Duplicate investigator (Phase 6)
 - DEDUPE_MODE only changes how find_duplicate gathers candidates: close_candidates() (simple) or
@@ -135,12 +147,30 @@ tests always use fakes, and avoid unnecessary real LLM calls.
 - The judge prompt treats the same specific error code as strong evidence of the same problem. A wrong
   "duplicate" guess only costs the reporter one click; a missed duplicate creates a second ticket.
 
+## Evaluation (Phase 7)
+- The eval runs the REAL graph.find_duplicate(); run_eval.py only swaps functions at runtime (eval Chroma
+  folder, BM25 instead of Jira keyword search, a Jira client that refuses requests, call-counting wrappers).
+  Never change bot code for the eval.
+- Frozen inputs (eval/data/index.json, queries_test.json, queries_tuning.json) are written once by
+  prepare.py and never regenerated (only --rebuild). eval/data/ and eval/results/ are git-ignored
+  (the dataset has no licence file).
+- results.jsonl is append-only, saved after every query; the last row per (run_id, method, query) wins.
+  Status done | pending | failed; rerunning a command resumes; --final turns what still fails into failed.
+- run_id = hash of dataset, frozen inputs, model, MAX_TOOL_CALLS, DUPLICATE_DISTANCE_CUTOFF,
+  DUPLICATE_CANDIDATES, prompts, triagebot/ code and EVAL_HARNESS_VERSION (bump it when run_eval.py changes
+  how queries run). Git is recorded but not hashed. Changing any of these starts a new run.
+- Never tune prompts, thresholds or code on TEST queries; use TUNING. report never calls the LLM.
+
 ## External API notes
 - Jira search: POST /rest/api/3/search/jql (the old /rest/api/3/search is removed). Paginate with nextPageToken.
 - Jira text search (`text ~ "..."`) needs ALL words to match and keeps codes like PAY-4002 as one word.
   search_text() escapes special characters with \\ instead of removing them; keep it that way.
   search_text(text, max_results=N) sends maxResults and reads only the first page.
 - Jira descriptions and comments must be Atlassian Document Format. Use the adf() helper.
+- Jira search with wrong JIRA_EMAIL/JIRA_API_TOKEN returns 200 with no issues, not 401: "indexed 0 issues"
+  from rebuild_index.py means check the Jira settings. The scripts take no arguments (--help runs them).
+- README diagrams are Mermaid. Never use a Mermaid keyword as a node id (graph, click, end, subgraph,
+  style, class): the diagram fails to render.
 - Chroma 1.5: set cosine with configuration={"hnsw": {"space": "cosine"}}; telemetry is off via
   Settings(anonymized_telemetry=False).
 - Slack: new reports = subtype None or "file_share"; thread replies also accept "thread_broadcast".
@@ -161,7 +191,8 @@ tests always use fakes, and avoid unnecessary real LLM calls.
   conftest also pins DEDUPE_MODE=simple and MAX_TOOL_CALLS=3, so values in your real .env can't leak into
   tests. Agent tests switch config.DEDUPE_MODE with monkeypatch. The `fake` fixture also fakes
   llm.agent_step (fake["agent_replies"], recorded in fake["agent_inputs"]) and jira_client.search_text
-  (fake["text_results"]).
+  (fake["text_results"]). conftest also pins a fake GOOGLE_API_KEYS; tests/test_key_rotation.py uses a
+  fake model that answers per key.
 - slack_ui.post() returns the message ts (print mode makes a fake one). Buttons are dicts
   {text, action_id, value}; the value is always the reporter's thread_ts. thread_reference() returns a
   real Slack permalink when a client is set (chat.getPermalink needs no scope).
@@ -176,7 +207,9 @@ tests always use fakes, and avoid unnecessary real LLM calls.
 - Agent mode, one session:   $env:DEDUPE_MODE="agent"; python cli.py   (PowerShell; Remove-Item Env:DEDUPE_MODE to go back)
 - Tests:                     pytest -q                (from Phase 2)
 - Run the bot:               python app.py            (from Phase 4)
-- Evaluation:                python eval/run_eval.py  (from Phase 7)
+- Eval inputs (once):        python eval/prepare.py   (no LLM; reuses frozen files)
+- Eval run (resumes):        python eval/run_eval.py vector|simple|agent [--set tuning] [--final]
+- Eval report (no LLM):      python eval/run_eval.py report
 
 ## Keeping this file up to date
 - At the end of every phase, propose updates to this file (status, new rules or gotchas, new commands) as a diff.
